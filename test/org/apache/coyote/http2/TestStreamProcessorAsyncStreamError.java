@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import jakarta.servlet.AsyncContext;
@@ -39,6 +40,10 @@ import org.apache.catalina.Context;
 import org.apache.catalina.Wrapper;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.coyote.AbstractProtocol;
+import org.apache.coyote.Adapter;
+import org.apache.coyote.Request;
+import org.apache.coyote.http11.upgrade.InternalHttpUpgradeHandler;
+import org.apache.tomcat.util.net.SocketWrapperBase;
 
 /**
  * Tests that the resources associated with a request that is in asynchronous mode are released when the connection
@@ -272,6 +277,41 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
     }
 
 
+    private volatile Http2UpgradeHandler handler;
+
+
+    @Override
+    protected Http2Protocol createHttp2Protocol() {
+        return new UpgradableHttp2Protocol() {
+            @Override
+            public InternalHttpUpgradeHandler getInternalUpgradeHandler(SocketWrapperBase<?> socketWrapper,
+                    Adapter adapter, Request coyoteRequest) {
+                InternalHttpUpgradeHandler result =
+                        super.getInternalUpgradeHandler(socketWrapper, adapter, coyoteRequest);
+                handler = (Http2UpgradeHandler) result;
+                return result;
+            }
+        };
+    }
+
+
+    /*
+     * When the number of streams processed concurrently is limited, wait for the container thread that processed the
+     * HTTP upgrade request (stream 1) to release its execution slot. Otherwise the request for stream 3 may be queued
+     * while that slot is being released, and only processed when another stream completes.
+     */
+    private void waitForIdleExecutionSlots() throws Exception {
+        Field field = Http2UpgradeHandler.class.getDeclaredField("streamConcurrency");
+        field.setAccessible(true);
+        AtomicInteger streamConcurrency = (AtomicInteger) field.get(handler);
+        long end = System.currentTimeMillis() + WAIT_LIMIT;
+        while (streamConcurrency.get() > 0 && System.currentTimeMillis() < end) {
+            Thread.sleep(10);
+        }
+        Assert.assertEquals("The upgrade request did not release its execution slot", 0, streamConcurrency.get());
+    }
+
+
     private int baseline = -1;
 
     private int getBaseline() {
@@ -374,6 +414,10 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
         doHttpUpgrade();
         sendClientPreface();
         validateHttp2InitialResponse(maxConcurrentStreams);
+
+        if (maxConcurrentStreamExecution > 0) {
+            waitForIdleExecutionSlots();
+        }
 
         // Only stream processors are counted
         baseline = waitingProcessors();
